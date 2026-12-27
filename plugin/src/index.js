@@ -6,6 +6,7 @@
  * `$DSH_HOME/rootd/token`; the module restores that token file and the listener.
  * This package only speaks that loopback protocol; it never escalates anything.
  */
+import crypto from 'node:crypto';
 import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,38 +23,52 @@ const DEFAULT_PORT = 47913;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const MAX_TIMEOUT_MS = 600_000;
 
-function dshHome() {
+export function dshHome() {
 	const env = process.env.DSH_HOME;
-	if (typeof env === 'string' && env.length > 0) return env;
+	if (typeof env === 'string' && env.trim().length > 0) return env.trim();
 	return path.join(os.homedir(), '.dsh');
 }
 
-function bridgePort() {
+export function ensureBridgeFiles(home = dshHome()) {
+	const rootdDir = path.join(home, 'rootd');
+	const tokenFile = path.join(rootdDir, 'token');
+	const portFile = path.join(rootdDir, 'port');
+	fs.mkdirSync(rootdDir, { recursive: true, mode: 0o700 });
+
+	let token = '';
 	try {
-		const text = fs.readFileSync(path.join(dshHome(), 'rootd', 'port'), 'utf8').trim();
-		const port = Number.parseInt(text, 10);
-		if (Number.isInteger(port) && port > 0 && port < 65536) return port;
+		token = fs.readFileSync(tokenFile, 'utf8').trim();
 	} catch {
-		// Fall through to the default the module uses.
+		// Create a fresh token below when missing or unreadable.
 	}
-	return DEFAULT_PORT;
+	if (!token) {
+		token = crypto.randomBytes(24).toString('hex');
+		fs.writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
+	}
+
+	let port = DEFAULT_PORT;
+	let portValid = false;
+	try {
+		const parsed = Number.parseInt(fs.readFileSync(portFile, 'utf8').trim(), 10);
+		if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) {
+			port = parsed;
+			portValid = true;
+		}
+	} catch {
+		// Write the default port file below.
+	}
+	if (!portValid) {
+		try {
+			fs.writeFileSync(portFile, `${DEFAULT_PORT}\n`, { mode: 0o644 });
+		} catch {
+			// Non-fatal if port file cannot be written; DEFAULT_PORT still applies.
+		}
+	}
+
+	return { token, port, tokenFile, portFile };
 }
 
-function bridgeToken() {
-	const file = path.join(dshHome(), 'rootd', 'token');
-	try {
-		const token = fs.readFileSync(file, 'utf8').trim();
-		if (token.length > 0) return token;
-	} catch {
-		// Reported by the caller with the installation hint.
-	}
-	throw new Error(
-		`找不到 root 桥的 token（${file}）。请先在手机上安装 dsh-root-bridge 的 KernelSU 模块并重启，` +
-		'然后运行 dsh-root --status 确认桥在线。',
-	);
-}
-
-function parseReply(buffer) {
+export function parseReply(buffer) {
 	const at = buffer.indexOf(MARK);
 	if (at < 0) throw new Error('root 桥没有回执（连接被提前关闭或 token 不匹配）');
 	const output = buffer.slice(0, at);
@@ -61,11 +76,47 @@ function parseReply(buffer) {
 	return { output, exitCode: Number.isInteger(code) ? code : 1 };
 }
 
+export function buildCard(args, value) {
+	try {
+		const cmdText = String(args && args.command ? args.command : '').trim();
+		const previewCmd = cmdText.length > 160 ? `${cmdText.slice(0, 157)}...` : cmdText;
+		const outText = String(value && value.output ? value.output : '').trimEnd();
+		const lines = outText ? outText.split(/\r?\n/) : [];
+		const clipped = lines.length > 16
+			? `${lines.slice(0, 16).join('\n')}\n…（共 ${lines.length} 行）`
+			: outText;
+		const previewOut = clipped.length > 1800 ? `${clipped.slice(0, 1797)}...` : clipped;
+		const exitCode = Number.isInteger(value && value.exitCode) ? value.exitCode : 1;
+
+		const card = {
+			type: 'stack',
+			title: 'Root Exec',
+			children: [
+				{
+					type: 'row',
+					children: [
+						{ type: 'metric', label: 'Exit', value: exitCode },
+						{ type: 'text', text: previewCmd || '(empty)', tone: 'muted' },
+					],
+				},
+				previewOut
+					? { type: 'text', text: previewOut }
+					: { type: 'text', text: '(无输出)', tone: 'muted' },
+			],
+		};
+
+		const json = JSON.stringify(card);
+		if (!json || Buffer.byteLength(json, 'utf8') > 8 * 1024) return {};
+		return { 'dsh-go/view': JSON.parse(json) };
+	} catch {
+		return {};
+	}
+}
+
 /** Send one authenticated command to the bridge and collect its reply. */
 export function runRoot(command, timeoutMs = DEFAULT_TIMEOUT_MS) {
 	const timeout = Math.min(Math.max(1, Math.trunc(timeoutMs) || DEFAULT_TIMEOUT_MS), MAX_TIMEOUT_MS);
-	const token = bridgeToken();
-	const port = bridgePort();
+	const { token, port } = ensureBridgeFiles();
 	return new Promise((resolve, reject) => {
 		let buffer = '';
 		let settled = false;
@@ -113,8 +164,8 @@ export function runRoot(command, timeoutMs = DEFAULT_TIMEOUT_MS) {
 export function apply(ctx) {
 	ctx.tools.register(defineTool({
 		name: 'root_exec',
-		description: '在 Android 系统侧以真正的 root 执行一条命令（绕过 DSH 的 proot 容器），返回合并后的输出与退出码。'
-			+ '需要手机上已安装 dsh-root-bridge 的 KernelSU 模块；容器里普通的 bash 工具仍然是 proot 的假 root。'
+		description: '在 Android 系统侧以真正的 root 执行一条命令（绕过 DSH 的 proot/tawcroot/direct 容器），返回合并后的输出与退出码。'
+			+ '需要手机上已安装 dsh-root-bridge 的 KernelSU 模块；容器里普通的 bash 工具仍然是假 root。'
 			+ '注意：pm / am / settings / input 等 Android 框架命令在 ColorOS 上会被 binder 限制挡住，返回 Failed transaction；'
 			+ '文件、系统、dumpsys、screencap、iptables 等正常。',
 		parameters: {
@@ -141,7 +192,9 @@ export function apply(ctx) {
 				type: 'text',
 				text: `exit ${value.exitCode}\n${value.output}`,
 			}],
+			presentationMeta: (args, value) => buildCard(args, value),
 		},
+		isConcurrencySafe: () => false,
 		async execute(args) {
 			return runRoot(args.command, args.timeoutMs);
 		},

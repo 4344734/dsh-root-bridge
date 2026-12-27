@@ -15,9 +15,11 @@ log() {
 
 find_rootfs() {
   if [ -n "$DSH_ROOT_ROOTFS" ]; then echo "$DSH_ROOT_ROOTFS"; return; fi
-  for base in /data/user/0 /data/data; do
-    d="$base/io.github.ccch1mneyyy.dsh_app/files/runtime/rootfs"
-    if [ -d "$d" ]; then echo "$d"; return; fi
+  for pkg in io.github.ccch1mneyyy.dsh_app io.github.ccch1mneyyy.dsh_app.run; do
+    for base in /data/user/0 /data/data; do
+      d="$base/$pkg/files/runtime/rootfs"
+      if [ -d "$d" ]; then echo "$d"; return; fi
+    done
   done
   d=$(ls -d /data/user/0/*/files/runtime/rootfs 2>/dev/null | head -n 1)
   [ -n "$d" ] && echo "$d"

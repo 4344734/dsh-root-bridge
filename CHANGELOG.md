@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.7 / 插件 0.2.0
+
+- **DSH Go 2.0（引擎 `v0.3.0-rc.2`）完整适配**：
+  - `dsh-root` 改用容器内置 `node` 实现，彻底移除对 `python3` 的依赖（2.0 `ubuntu-noble-arm64` rootfs 默认不预装 `python3`），并优先读取 `$DSH_HOME`，同时兼容 `proot`、`tawcroot` 与 `direct` 三种运行模式
+  - `plugin/package.json` 放宽 `peerDependencies`（`@deepseek-ai/cordis` `>=4.0.5 <5.0.0`，`@deepseek-ai/dsh-tools` `>=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0`），并补齐 `engines.dsh`、`repository` 与 `./cordis.patch.yml` 导出
+  - 插件 `src/index.js` 增加 `ensureBridgeFiles()` 自动生成 token/port（无需先手动运行 `dsh-root`），并新增 `presentationMeta` 原生工具卡片
+  - `lib.sh` / `conn.sh` 增加 `io.github.ccch1mneyyy.dsh_app.run` 预览版路径兼容
+
 ## v1.6
 
 - 发布版不再附带 ColorOS 解冻助手（该助手此前每 30 秒检查一次 cgroup，属于可选的省电争议功能）

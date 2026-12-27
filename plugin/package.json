@@ -1,36 +1,46 @@
 {
   "name": "dsh-root-bridge",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "在 DSH 里以真正的 root 执行 Android 侧命令（配合 KernelSU 模块 dsh-root-bridge）",
   "type": "module",
   "main": "src/index.js",
   "exports": {
     ".": "./src/index.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
   },
   "files": [
     "src",
     "cordis.patch.yml",
     "README.md"
   ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
   "keywords": [
     "dsh",
     "dsh-plugin",
+    "dsh-bundle",
     "android",
     "root",
     "kernelsu"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/4344734/dsh-root-bridge.git"
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0"
+  },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "4.0.5 || 4.1.0",
-    "@deepseek-ai/dsh-tools": "0.2.1-rc.4 || 0.2.2-rc.1"
+    "@deepseek-ai/cordis": ">=4.0.5 <5.0.0",
+    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
-  },
-  "engines": {
-    "node": "^22.19.0 || >=24.0.0"
   },
   "publishConfig": {
     "access": "public"

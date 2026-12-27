@@ -1,6 +1,6 @@
 id=dsh-root-bridge
 name=DSH Go Root Bridge
-version=1.6
-versionCode=7
+version=1.7
+versionCode=8
 author=DSH Go
-description=给 DSH Go 容器一条 root 命令通道（仅 127.0.0.1:47913，token 校验）。桥挂掉立即重拉、客户端靠文件事件自动补回，平时不轮询。
+description=给 DSH Go 容器（1.x / 2.0）一条 root 命令通道（仅 127.0.0.1:47913，token 校验）。内置 Node 客户端，零 Python 依赖，支持自动补回与断线重拉。

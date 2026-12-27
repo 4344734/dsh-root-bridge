@@ -1,265 +1,313 @@
-#!/usr/bin/env python3
-"""dsh-root — run commands as real root outside the proot container.
+#!/bin/sh
+# dsh-root — run commands as real root outside the proot/tawcroot/direct container.
+# Zero Python dependency: works on both DSH Go 1.x and 2.0 (v0.3.0-rc.2+).
+
+NODE_BIN=""
+for cand in "${DSH_NODE_BIN:-}" "$(command -v node 2>/dev/null)" /usr/local/bin/node /opt/node/bin/node "${DSH_GO_RUNTIME_ROOT:-}/opt/node/bin/node"; do
+  if [ -n "$cand" ] && [ -x "$cand" ]; then
+    NODE_BIN="$cand"
+    break
+  fi
+done
+
+if [ -z "$NODE_BIN" ]; then
+  echo "dsh-root: node not found (PATH=$PATH)" >&2
+  exit 127
+fi
+
+exec "$NODE_BIN" -e '
+const net = require("node:net");
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const crypto = require("node:crypto");
+
+const HELP = `dsh-root — run commands as real root outside the proot container.
 
 Talks to the root bridge (toybox nc on 127.0.0.1) from the KernelSU module
 "dsh-root-bridge". This process is the normal app uid; the bridge runs as root.
 
-  dsh-root '<cmd>'                run a command
+  dsh-root \x27<cmd>\x27                run a command
   echo ... | dsh-root             run stdin
   dsh-root --status               is the bridge up?
-  dsh-root --stream '<cmd>'       print output as it arrives (logcat, ping…)
-  dsh-root --timeout 30 '<cmd>'   stop the command after N seconds
-  dsh-root --as 2000 '<cmd>'      run as another uid (su <uid>)
+  dsh-root --stream \x27<cmd>\x27       print output as it arrives (logcat, ping…)
+  dsh-root --timeout 30 \x27<cmd>\x27   stop the command after N seconds
+  dsh-root --as 2000 \x27<cmd>\x27      run as another uid (su <uid>)
   dsh-root --put <local> <remote> upload a file
   dsh-root --get <remote> [local] download a file (stdout when local omitted)
-  dsh-root --bg '<cmd>'           run in background, print job id
+  dsh-root --bg \x27<cmd>\x27           run in background, print job id
   dsh-root --jobs                 list background jobs
-  dsh-root --job <id> [lines]     show a job's log (default 50 lines)
-  dsh-root --kill <id>            stop a background job
-"""
-import base64
-import binascii
-import os
-import secrets
-import socket
-import sys
+  dsh-root --job <id> [lines]     show a job\x27s log (default 50 lines)
+  dsh-root --kill <id>            stop a background job`;
 
-HOME = os.path.expanduser("~") or "/root"
-if not os.path.isdir(os.path.join(HOME, ".dsh")):
-    HOME = "/root"
-TOKEN = os.path.join(HOME, ".dsh", "rootd", "token")
-PORTF = os.path.join(HOME, ".dsh", "rootd", "port")
-MARK = b"__RC__"
-PORT = 47913
-JOB_DIR = "/data/local/tmp/dsh-jobs"
-CHUNK = 48 * 1024
+function resolveDshHome() {
+  const env = process.env.DSH_HOME;
+  if (typeof env === "string" && env.trim().length > 0) return env.trim();
+  const home = os.homedir() || "/root";
+  const candidate = path.join(home, ".dsh");
+  if (fs.existsSync(candidate) || home === "/root") return candidate;
+  if (fs.existsSync("/root/.dsh")) return "/root/.dsh";
+  return candidate;
+}
 
-HINT = ("  KernelSU 模块 dsh-root-bridge 没启用，或桥被杀。\n"
-        "  手动启动：sh /sdcard/Download/DSH-Go/root-bridge/start.sh")
-FRAMEWORK_HINT = ("提示：这是 Android 框架命令，ColorOS 在这条 root 通道上挡了它。\n"
-                  "  文件/系统类命令正常；框架类可以改用手机操控工具，或 dumpsys 只读查询。")
+const DSH_HOME = resolveDshHome();
+const ROOTD_DIR = path.join(DSH_HOME, "rootd");
+const TOKEN_FILE = path.join(ROOTD_DIR, "token");
+const PORT_FILE = path.join(ROOTD_DIR, "port");
+const MARK = Buffer.from("__RC__");
+const DEFAULT_PORT = 47913;
+const JOB_DIR = "/data/local/tmp/dsh-jobs";
+const CHUNK = 48 * 1024;
 
+const HINT =
+  "  KernelSU 模块 dsh-root-bridge 没启用，或桥被杀。\n" +
+  "  手动启动：sh /sdcard/Download/DSH-Go/root-bridge/start.sh";
+const FRAMEWORK_HINT =
+  "提示：这是 Android 框架命令，ColorOS 在这条 root 通道上挡了它。\n" +
+  "  文件/系统类命令正常；框架类可以改用手机操控工具，或 dumpsys 只读查询。";
 
-def shq(text):
-    return "'" + text.replace("'", "'\\''") + "'"
+function shq(text) {
+  return "\x27" + String(text).replace(/\x27/g, "\x27\\\x27\x27") + "\x27";
+}
 
+function die(msg, code = 111) {
+  process.stderr.write(String(msg).replace(/\n+$/, "") + "\n");
+  process.exit(code);
+}
 
-def ensure_token():
-    os.makedirs(os.path.dirname(TOKEN), mode=0o700, exist_ok=True)
-    try:
-        value = open(TOKEN, encoding="utf-8").read().strip()
-    except OSError:
-        value = ""
-    if not value:
-        value = secrets.token_hex(24)
-        fd = os.open(TOKEN, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(value + "\n")
-    try:
-        int(open(PORTF, encoding="utf-8").read().strip())
-    except (OSError, ValueError):
-        with open(PORTF, "w", encoding="utf-8") as f:
-            f.write(f"{PORT}\n")
+function ensureToken() {
+  fs.mkdirSync(ROOTD_DIR, { recursive: true, mode: 0o700 });
+  let value = "";
+  try {
+    value = fs.readFileSync(TOKEN_FILE, "utf8").trim();
+  } catch {}
+  if (!value) {
+    value = crypto.randomBytes(24).toString("hex");
+    fs.writeFileSync(TOKEN_FILE, value + "\n", { mode: 0o600 });
+  }
+  let portOk = false;
+  try {
+    const p = Number.parseInt(fs.readFileSync(PORT_FILE, "utf8").trim(), 10);
+    if (Number.isInteger(p) && p > 0 && p < 65536) portOk = true;
+  } catch {}
+  if (!portOk) {
+    fs.writeFileSync(PORT_FILE, `${DEFAULT_PORT}\n`, { mode: 0o644 });
+  }
+}
 
+function readPort() {
+  try {
+    const p = Number.parseInt(fs.readFileSync(PORT_FILE, "utf8").trim(), 10);
+    if (Number.isInteger(p) && p > 0 && p < 65536) return p;
+  } catch {}
+  return DEFAULT_PORT;
+}
 
-def die(msg, code=111):
-    sys.stderr.write(msg.rstrip() + "\n")
-    sys.exit(code)
+function readToken() {
+  return fs.readFileSync(TOKEN_FILE, "utf8").trim();
+}
 
+function connect(timeoutMs = 5000) {
+  return new Promise((resolve) => {
+    const port = readPort();
+    const sock = net.createConnection({ host: "127.0.0.1", port });
+    const timer = setTimeout(() => {
+      sock.destroy();
+      die(`dsh-root: root 桥连接超时。\n${HINT}`);
+    }, timeoutMs);
+    sock.once("connect", () => {
+      clearTimeout(timer);
+      resolve({ sock, port });
+    });
+    sock.once("error", () => {
+      clearTimeout(timer);
+      die(`dsh-root: root 桥没在跑。\n${HINT}`);
+    });
+  });
+}
 
-def connect(timeout=5):
-    try:
-        port = int(open(PORTF, encoding="utf-8").read().strip())
-        sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
-    except OSError:
-        die(f"dsh-root: root 桥没在跑。\n{HINT}")
-    sock.settimeout(None)
-    return sock, port
+async function run(cmd, { stream = false, timeout = null, asUid = null, sinkFd = null, quiet = false } = {}) {
+  if (timeout) {
+    cmd = `timeout ${Number.parseInt(timeout, 10)} /system/bin/sh -c ${shq(cmd)}`;
+  }
+  if (asUid !== null && asUid !== undefined) {
+    cmd = `su ${Number.parseInt(asUid, 10)} -c ${shq(cmd)}`;
+  }
+  const { sock } = await connect();
+  const token = readToken();
 
+  return new Promise((resolve) => {
+    let buf = Buffer.alloc(0);
+    let rc = null;
+    let dec = "";
+    const outChunks = [];
 
-def send(sock, cmd):
-    token = open(TOKEN, encoding="utf-8").read().strip()
-    sock.sendall(token.encode() + b"\n" + cmd.encode())
-    sock.shutdown(socket.SHUT_WR)
+    function emit(payload) {
+      if (!payload || payload.length === 0) return;
+      if (sinkFd !== null) {
+        dec += payload.toString("ascii").replace(/\s+/g, "");
+        const usable = dec.length - (dec.length % 4);
+        if (usable > 0) {
+          const chunk = dec.slice(0, usable);
+          dec = dec.slice(usable);
+          fs.writeSync(sinkFd, Buffer.from(chunk, "base64"));
+        }
+      } else if (stream) {
+        process.stdout.write(payload);
+      } else {
+        outChunks.push(payload);
+      }
+    }
 
+    sock.on("data", (data) => {
+      if (rc !== null) return;
+      buf = Buffer.concat([buf, data]);
+      const at = buf.indexOf(MARK);
+      if (at >= 0) {
+        emit(buf.subarray(0, at));
+        const rest = buf.subarray(at + MARK.length).toString("utf8");
+        buf = Buffer.alloc(0);
+        const parsed = Number.parseInt(rest.split("\n", 1)[0].trim(), 10);
+        rc = Number.isInteger(parsed) ? parsed : 1;
+        sock.destroy();
+        return;
+      }
+      const keep = MARK.length - 1;
+      if (buf.length > keep) {
+        emit(buf.subarray(0, buf.length - keep));
+        buf = buf.subarray(buf.length - keep);
+      }
+    });
 
-def run(cmd, stream=False, timeout=None, as_uid=None, sink=None, quiet=False):
-    """Run one command; returns its exit code. sink=base64 file for --get."""
-    if timeout:
-        cmd = f"timeout {int(timeout)} /system/bin/sh -c {shq(cmd)}"
-    if as_uid:
-        cmd = f"su {int(as_uid)} -c {shq(cmd)}"
-    sock, _ = connect()
-    send(sock, cmd)
+    sock.on("error", () => {});
 
-    buf = b""
-    rc = None
-    dec = b""
-    out = []
+    sock.on("close", () => {
+      if (buf.length > 0) emit(buf);
+      if (rc === null) rc = 1;
+      if (sinkFd !== null) {
+        if (dec.length > 0) {
+          const pad = (4 - (dec.length % 4)) % 4;
+          fs.writeSync(sinkFd, Buffer.from(dec + "=".repeat(pad), "base64"));
+        }
+      } else if (!stream && !quiet) {
+        const text = Buffer.concat(outChunks).toString("utf8");
+        if (text) {
+          process.stdout.write(text.endsWith("\n") ? text : text + "\n");
+        }
+        if (text.includes("Failed transaction (2147483646)")) {
+          process.stderr.write(FRAMEWORK_HINT + "\n");
+        }
+      }
+      resolve(rc);
+    });
 
-    def emit(payload):
-        nonlocal dec
-        if not payload:
-            return
-        if sink is not None:
-            dec += payload
-            usable = len(dec) - len(dec) % 4
-            if usable:
-                chunk, dec = dec[:usable], dec[usable:]
-                try:
-                    sink.write(base64.b64decode(chunk))
-                except binascii.Error:
-                    pass
-        elif stream:
-            sys.stdout.buffer.write(payload)
-            sys.stdout.buffer.flush()
-        else:
-            out.append(payload)
+    sock.end(Buffer.concat([Buffer.from(token + "\n", "utf8"), Buffer.from(cmd, "utf8")]));
+  });
+}
 
-    try:
-        while True:
-            try:
-                data = sock.recv(65536)
-            except ConnectionResetError:
-                data = b""
-            if not data:
-                break
-            buf += data
-            at = buf.find(MARK)
-            if at >= 0:
-                emit(buf[:at])
-                rest = buf[at + len(MARK):]
-                buf = b""
-                try:
-                    rc = int(rest.split(b"\n", 1)[0].strip())
-                except ValueError:
-                    rc = 1
-                break
-            keep = len(MARK) - 1
-            if len(buf) > keep:
-                emit(buf[:-keep])
-                buf = buf[-keep:]
-    finally:
-        sock.close()
+async function main() {
+  ensureToken();
+  const args = process.argv.slice(1);
+  if (args.length === 0) {
+    const cmd = fs.readFileSync(0, "utf8");
+    if (!cmd.trim()) die("用法：dsh-root \x27<命令>\x27  或  echo \x27<命令>\x27 | dsh-root", 2);
+    process.exit(await run(cmd));
+  }
 
-    emit(buf)
-    if rc is None:
-        rc = 1
+  const head = args[0];
+  const rest = args.slice(1);
 
-    if sink is not None:
-        if dec:
-            try:
-                sink.write(base64.b64decode(dec + b"=" * (-len(dec) % 4)))
-            except binascii.Error:
-                pass
-        sink.flush()
-    elif not stream and not quiet:
-        text = b"".join(out).decode("utf-8", "replace")
-        if text:
-            sys.stdout.write(text if text.endswith("\n") else text + "\n")
-        if "Failed transaction (2147483646)" in text:
-            sys.stderr.write(FRAMEWORK_HINT + "\n")
-    return rc
+  if (head === "--help" || head === "-h") {
+    console.log(HELP);
+    return;
+  }
+  if (head === "--status" || head === "--ping") {
+    const { sock, port } = await connect(3000);
+    sock.destroy();
+    console.log(`dsh-root: 桥正常（127.0.0.1:${port}）`);
+    return;
+  }
+  if (head === "--stream") {
+    process.exit(await run(rest.join(" "), { stream: true }));
+  }
+  if (head === "--timeout") {
+    if (rest.length < 2) die("用法：dsh-root --timeout 秒 \x27<命令>\x27", 2);
+    process.exit(await run(rest.slice(1).join(" "), { timeout: rest[0] }));
+  }
+  if (head === "--as") {
+    if (rest.length < 2) die("用法：dsh-root --as UID \x27<命令>\x27", 2);
+    process.exit(await run(rest.slice(1).join(" "), { asUid: rest[0] }));
+  }
+  if (head === "--put") {
+    if (rest.length !== 2) die("用法：dsh-root --put <本地文件> <远端路径>", 2);
+    const [local, remote] = rest;
+    const data = fs.readFileSync(local);
+    if (await run(`: > ${shq(remote)}`, { quiet: true }) !== 0) {
+      die("dsh-root: 无法在远端创建文件");
+    }
+    for (let at = 0; at < data.length; at += CHUNK) {
+      const chunk = data.subarray(at, at + CHUNK).toString("base64");
+      if (await run(`printf \x27%s\x27 ${shq(chunk)} | base64 -d >> ${shq(remote)}`, { quiet: true }) !== 0) {
+        die(`dsh-root: 上传中断（第 ${Math.floor(at / CHUNK) + 1} 块）`);
+      }
+    }
+    process.stderr.write(`dsh-root: 已上传 ${local} -> ${remote}（${data.length} 字节）\n`);
+    return;
+  }
+  if (head === "--get") {
+    if (rest.length === 0) die("用法：dsh-root --get <远端路径> [本地文件]", 2);
+    const remote = rest[0];
+    if (rest.length >= 2) {
+      const fd = fs.openSync(rest[1], "w");
+      const rc = await run(`base64 -w0 ${shq(remote)}`, { sinkFd: fd });
+      fs.closeSync(fd);
+      if (rc === 0) process.stderr.write(`dsh-root: 已下载 ${remote} -> ${rest[1]}\n`);
+      process.exit(rc);
+    }
+    process.exit(await run(`base64 -w0 ${shq(remote)}`, { sinkFd: 1 }));
+  }
+  if (head === "--bg") {
+    const cmd = rest.join(" ");
+    if (!cmd) die("用法：dsh-root --bg \x27<命令>\x27", 2);
+    const script =
+      `mkdir -p ${JOB_DIR}; ` +
+      `id=j$(date +%s%N | tail -c 7); ` +
+      `setsid /system/bin/sh -c ${shq(cmd)} > ${JOB_DIR}/$id.log 2>&1 & ` +
+      `echo $! > ${JOB_DIR}/$id.pid; echo $id`;
+    process.exit(await run(script));
+  }
+  if (head === "--jobs") {
+    const script =
+      `mkdir -p ${JOB_DIR}; for p in ${JOB_DIR}/*.pid; do ` +
+      `[ -e "$p" ] || continue; id=$(basename "$p" .pid); ` +
+      `pid=$(cat "$p"); ` +
+      `if kill -0 "$pid" 2>/dev/null; then st=running; else st=done; fi; ` +
+      `sz=$(stat -c %s ${JOB_DIR}/$id.log 2>/dev/null); ` +
+      `echo "$id $pid $st \${sz:-0}B"; done`;
+    process.exit(await run(script));
+  }
+  if (head === "--job") {
+    if (rest.length === 0) die("用法：dsh-root --job <id> [行数]", 2);
+    const n = rest.length > 1 && /^\d+$/.test(rest[1]) ? rest[1] : "50";
+    process.exit(await run(`tail -n ${n} ${JOB_DIR}/${shq(rest[0])}.log 2>/dev/null || echo \x27(没有这个任务的日志)\x27`));
+  }
+  if (head === "--kill") {
+    if (rest.length === 0) die("用法：dsh-root --kill <id>", 2);
+    const jid = shq(rest[0]);
+    const script =
+      `pid=$(cat ${JOB_DIR}/${jid}.pid 2>/dev/null); ` +
+      `if [ -n "$pid" ] && kill -TERM -$pid 2>/dev/null; then echo killed $pid; ` +
+      `else echo \x27没能结束（任务可能已退出）\x27; fi`;
+    process.exit(await run(script));
+  }
+  if (head.startsWith("--")) {
+    die(`dsh-root: 未知选项 ${head}（dsh-root --help 看用法）`, 2);
+  }
 
+  process.exit(await run(args.join(" ")));
+}
 
-def main():
-    ensure_token()
-    args = sys.argv[1:]
-    if not args:
-        cmd = sys.stdin.read()
-        if not cmd.strip():
-            die("用法：dsh-root '<命令>'  或  echo '<命令>' | dsh-root", 2)
-        sys.exit(run(cmd))
-
-    head = args[0]
-    rest = args[1:]
-
-    if head in ("--help", "-h"):
-        print(__doc__.strip())
-        return
-    if head in ("--status", "--ping"):
-        sock, port = connect(timeout=3)
-        sock.close()
-        print(f"dsh-root: 桥正常（127.0.0.1:{port}）")
-        return
-    if head == "--stream":
-        sys.exit(run(" ".join(rest), stream=True))
-    if head == "--timeout":
-        if len(rest) < 2:
-            die("用法：dsh-root --timeout 秒 '<命令>'", 2)
-        sys.exit(run(" ".join(rest[1:]), timeout=rest[0]))
-    if head == "--as":
-        if len(rest) < 2:
-            die("用法：dsh-root --as UID '<命令>'", 2)
-        sys.exit(run(" ".join(rest[1:]), as_uid=rest[0]))
-
-    if head == "--put":
-        if len(rest) != 2:
-            die("用法：dsh-root --put <本地文件> <远端路径>", 2)
-        local, remote = rest
-        with open(local, "rb") as f:
-            data = f.read()
-        if run(f": > {shq(remote)}", quiet=True) != 0:
-            die("dsh-root: 无法在远端创建文件")
-        for at in range(0, len(data), CHUNK):
-            chunk = base64.b64encode(data[at:at + CHUNK]).decode()
-            if run(f"printf '%s' {shq(chunk)} | base64 -d >> {shq(remote)}", quiet=True) != 0:
-                die(f"dsh-root: 上传中断（第 {at // CHUNK + 1} 块）")
-        sys.stderr.write(f"dsh-root: 已上传 {local} -> {remote}（{len(data)} 字节）\n")
-        return
-
-    if head == "--get":
-        if not rest:
-            die("用法：dsh-root --get <远端路径> [本地文件]", 2)
-        remote = rest[0]
-        if len(rest) >= 2:
-            with open(rest[1], "wb") as f:
-                rc = run(f"base64 -w0 {shq(remote)}", sink=f)
-            if rc == 0:
-                sys.stderr.write(f"dsh-root: 已下载 {remote} -> {rest[1]}\n")
-            sys.exit(rc)
-        sys.exit(run(f"base64 -w0 {shq(remote)}", sink=sys.stdout.buffer))
-
-    if head == "--bg":
-        cmd = " ".join(rest)
-        if not cmd:
-            die("用法：dsh-root --bg '<命令>'", 2)
-        script = (f"mkdir -p {JOB_DIR}; "
-                  f"id=j$(date +%s%N | tail -c 7); "
-                  f"setsid /system/bin/sh -c {shq(cmd)} > {JOB_DIR}/$id.log 2>&1 & "
-                  f"echo $! > {JOB_DIR}/$id.pid; echo $id")
-        sys.exit(run(script))
-
-    if head == "--jobs":
-        script = (f"mkdir -p {JOB_DIR}; for p in {JOB_DIR}/*.pid; do "
-                  f"[ -e \"$p\" ] || continue; id=$(basename \"$p\" .pid); "
-                  f"pid=$(cat \"$p\"); "
-                  f"if kill -0 \"$pid\" 2>/dev/null; then st=running; else st=done; fi; "
-                  f"sz=$(stat -c %s {JOB_DIR}/$id.log 2>/dev/null); "
-                  f"echo \"$id $pid $st ${{sz:-0}}B\"; done")
-        sys.exit(run(script))
-
-    if head == "--job":
-        if not rest:
-            die("用法：dsh-root --job <id> [行数]", 2)
-        n = rest[1] if len(rest) > 1 and rest[1].isdigit() else "50"
-        sys.exit(run(f"tail -n {n} {JOB_DIR}/{shq(rest[0])}.log 2>/dev/null "
-                     f"|| echo '(没有这个任务的日志)'"))
-
-    if head == "--kill":
-        if not rest:
-            die("用法：dsh-root --kill <id>", 2)
-        jid = shq(rest[0])
-        script = (f"pid=$(cat {JOB_DIR}/{jid}.pid 2>/dev/null); "
-                  f"if [ -n \"$pid\" ] && kill -TERM -$pid 2>/dev/null; then echo killed $pid; "
-                  f"else echo '没能结束（任务可能已退出）'; fi")
-        sys.exit(run(script))
-
-    if head.startswith("--"):
-        die(f"dsh-root: 未知选项 {head}（dsh-root --help 看用法）", 2)
-
-    sys.exit(run(" ".join(args)))
-
-
-if __name__ == "__main__":
-    main()
+main().catch((err) => {
+  die(err && err.message ? err.message : String(err));
+});
+' -- "$@"

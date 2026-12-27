@@ -4,9 +4,11 @@ export PATH=/system/bin:/system/xbin:/product/bin:/vendor/bin
 
 find_token() {
   if [ -n "$DSH_TOKEN_FILE" ]; then echo "$DSH_TOKEN_FILE"; return; fi
-  for base in /data/user/0 /data/data; do
-    f="$base/io.github.ccch1mneyyy.dsh_app/files/runtime/rootfs/root/.dsh/rootd/token"
-    if [ -s "$f" ]; then echo "$f"; return; fi
+  for pkg in io.github.ccch1mneyyy.dsh_app io.github.ccch1mneyyy.dsh_app.run; do
+    for base in /data/user/0 /data/data; do
+      f="$base/$pkg/files/runtime/rootfs/root/.dsh/rootd/token"
+      if [ -s "$f" ]; then echo "$f"; return; fi
+    done
   done
   ls /data/user/0/*/files/runtime/rootfs/root/.dsh/rootd/token 2>/dev/null | head -n 1
 }
